@@ -1,0 +1,8 @@
+build/
+__pycache__/
+*.pyc
+*.db
+*.sqlite3
+*.csv
+tempCodeRunnerFile.PY
+.venv/
