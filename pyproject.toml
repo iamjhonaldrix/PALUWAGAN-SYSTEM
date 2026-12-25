@@ -1,0 +1,29 @@
+[project]
+name = "paluwagan"
+version = "1.0.0"
+description = "Offline-first Paluwagan weekly tracker"
+requires-python = ">=3.10"
+dependencies = [
+    "flet>=1.1.0",
+]
+
+[tool.flet]
+org = "com.iamjhonaldrix.paluwagan"
+product = "Paluwagan"
+copyright = "Copyright (c) 2026 Jhon Aldrix O. Bernil"
+
+[tool.flet.app]
+path = "."
+
+[tool.flet.icons]
+android = "assets/icon.png"
+
+[tool.flet.splash]
+android = "assets/splash_android.png"
+color = "#0D6E6E"
+dark_color = "#0D6E6E"
+hide_animation = true
+
+[tool.flet.android]
+adaptive_icon_background = "#0D6E6E"
+split_per_abi = true

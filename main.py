@@ -3,6 +3,7 @@ import csv
 import datetime
 import io
 import random
+import shutil
 import sqlite3
 from collections import defaultdict
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ import flet as ft
 
 APP_DIR = Path(__file__).resolve().parent
 DB_PATH = APP_DIR / "paluwagan.db"
+PROOFS_DIR = APP_DIR / "proofs"
 
 MEMBER_TYPE_OPTIONS = [
     ("1.0", "1 (Full)", 1.0),
@@ -29,7 +31,7 @@ PAYMENT_METHODS = ["GCash", "Maya", "Cash", "Bank Transfer"]
 
 
 # --------------------------------------------------------------------------- #
-# Date / cycle logic (unchanged behaviour)
+# Date / cycle logic
 # --------------------------------------------------------------------------- #
 def parse_iso_date(date_str: str) -> datetime.date:
     try:
@@ -99,6 +101,7 @@ def normalize_cell_share(fraction: float) -> float:
         return 1.0
     return 0.5
 
+
 def share_label(fraction: float) -> str:
     norm = normalize_cell_share(fraction)
     if norm == 0.25:
@@ -106,6 +109,7 @@ def share_label(fraction: float) -> str:
     if norm == 1.0:
         return "1"
     return "1/2"
+
 
 # --------------------------------------------------------------------------- #
 # CSV member extraction
@@ -231,6 +235,7 @@ def db():
 
 
 def init_db() -> None:
+    PROOFS_DIR.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.executescript(
             """
@@ -267,6 +272,7 @@ def init_db() -> None:
                 status TEXT NOT NULL DEFAULT 'Unpaid',
                 payment_method TEXT DEFAULT 'GCash',
                 reference_no TEXT DEFAULT '',
+                proof_path TEXT DEFAULT '',
                 UNIQUE(group_id, member_id, week_date),
                 FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
                 FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE
@@ -291,9 +297,13 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_entries_group ON matrix_entries(group_id, week_date);
             """
         )
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(members)").fetchall()}
-        if "member_type" not in cols:
+        m_cols = {r[1] for r in conn.execute("PRAGMA table_info(members)").fetchall()}
+        if "member_type" not in m_cols:
             conn.execute("ALTER TABLE members ADD COLUMN member_type REAL NOT NULL DEFAULT 1.0;")
+
+        e_cols = {r[1] for r in conn.execute("PRAGMA table_info(matrix_entries)").fetchall()}
+        if "proof_path" not in e_cols:
+            conn.execute("ALTER TABLE matrix_entries ADD COLUMN proof_path TEXT DEFAULT '';")
 
 
 def _recalc_payout_dates(conn: sqlite3.Connection, group_id: int) -> None:
@@ -329,21 +339,32 @@ def load_group_data(group_id: int):
     return members, entries, {p["cycle_number"]: p for p in payouts}
 
 
-def upsert_entry(grp, member_id: int, week_date: str, frac: float, status: str, method: str, ref: str, conn=None):
+def upsert_entry(
+    grp,
+    member_id: int,
+    week_date: str,
+    frac: float,
+    status: str,
+    method: str,
+    ref: str,
+    proof_path: str = "",
+    conn=None,
+):
     frac = normalize_cell_share(frac)
     amount = grp["contribution"] * frac if status == "Paid" else 0.0
     sql = """
         INSERT INTO matrix_entries
-            (group_id, member_id, week_date, share_fraction, amount, status, payment_method, reference_no)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (group_id, member_id, week_date, share_fraction, amount, status, payment_method, reference_no, proof_path)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(group_id, member_id, week_date) DO UPDATE SET
             share_fraction = excluded.share_fraction,
             amount = excluded.amount,
             status = excluded.status,
             payment_method = excluded.payment_method,
-            reference_no = excluded.reference_no
+            reference_no = excluded.reference_no,
+            proof_path = excluded.proof_path
     """
-    params = (grp["id"], member_id, week_date, frac, amount, status, method, ref)
+    params = (grp["id"], member_id, week_date, frac, amount, status, method, ref, proof_path or "")
     if conn is not None:
         conn.execute(sql, params)
     else:
@@ -352,13 +373,13 @@ def upsert_entry(grp, member_id: int, week_date: str, frac: float, status: str, 
 
 
 # --------------------------------------------------------------------------- #
-# Matrix / payout calculations
+# Cycle / payout calculations
 # --------------------------------------------------------------------------- #
 def cycle_stats(grp, members, entries, payouts) -> list[dict]:
     """One dict per cycle: date, receiver (slot n), collected vs expected, payout record."""
     dates = generate_cycle_dates(grp["start_date"], len(members), grp["frequency"])
     by_slot = {m["slot_number"]: m for m in members}
-    expected = sum(grp["contribution"] * normalize_cell_share(m["member_type"]) for m in members)
+    expected = sum(grp["contribution"] * normalize_member_type(m["member_type"]) for m in members)
 
     collected = defaultdict(float)
     paid_count = defaultdict(int)
@@ -398,13 +419,19 @@ def current_cycle_index(stats: list[dict]) -> int | None:
 def main(page: ft.Page) -> None:
     init_db()
 
-    page.title = "Paluwagan Matrix"
+    page.title = "Paluwagan"
     page.theme_mode = ft.ThemeMode.LIGHT
     page.theme = ft.Theme(color_scheme_seed=ft.Colors.TEAL, use_material3=True)
     page.padding = 10
     page.scroll = ft.ScrollMode.AUTO
 
-    state = {"group_id": None, "tab_index": 0}
+    state = {
+        "group_id": None,
+        "tab_index": 0,
+        "selected_cycle_n": None,
+        "picker_mode": "csv",  # "csv" | "proof"
+        "pending_proof_callback": None,
+    }
 
     # ---- overlay helpers --------------------------------------------------- #
     def open_overlay(ctrl: ft.Control) -> None:
@@ -456,6 +483,7 @@ def main(page: ft.Page) -> None:
         ids = [g["id"] for g in groups]
         if state["group_id"] not in ids:
             state["group_id"] = groups[0]["id"]
+            state["selected_cycle_n"] = None
         with db() as conn:
             return conn.execute("SELECT * FROM groups WHERE id = ?", (state["group_id"],)).fetchone()
 
@@ -463,7 +491,7 @@ def main(page: ft.Page) -> None:
     summary_row = ft.ResponsiveRow(run_spacing=6, spacing=6)
     tab_content = ft.Column(spacing=10)
 
-    # ---- CSV import helpers (uses native storage picker via page.services) -- #
+    # ---- CSV & Proof file picker helpers ---------------------------------- #
     def import_extracted_members(extracted: list[dict]) -> None:
         grp = ensure_active_group()
         if not grp:
@@ -498,9 +526,40 @@ def main(page: ft.Page) -> None:
         notify(msg, error=(added == 0))
         refresh_all()
 
+    def save_proof_file(picked_file, prefix: str = "proof") -> str:
+        PROOFS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        orig_name = Path(getattr(picked_file, "name", None) or getattr(picked_file, "path", None) or "proof.jpg").name
+        safe_orig = "".join(ch if ch.isalnum() or ch in {".", "_", "-"} else "_" for ch in orig_name)
+        dest = PROOFS_DIR / f"{prefix}_{stamp}_{safe_orig}"
+
+        raw_bytes = getattr(picked_file, "bytes", None)
+        if raw_bytes:
+            dest.write_bytes(bytes(raw_bytes))
+            return str(dest)
+
+        path_val = getattr(picked_file, "path", None)
+        if path_val and Path(path_val).exists():
+            shutil.copy2(path_val, dest)
+            return str(dest)
+
+        raise ValueError("Could not read selected proof file.")
+
     def handle_picked_files(files) -> None:
         if not files:
             return
+        mode = state["picker_mode"]
+        if mode == "proof":
+            cb = state["pending_proof_callback"]
+            state["pending_proof_callback"] = None
+            if cb:
+                try:
+                    saved_path = save_proof_file(files[0])
+                    cb(saved_path)
+                except Exception as exc:
+                    notify(f"Proof upload failed: {exc}", error=True)
+            return
+
         f = files[0]
         try:
             raw_bytes = getattr(f, "bytes", None)
@@ -522,19 +581,21 @@ def main(page: ft.Page) -> None:
         if files is not None:
             handle_picked_files(files)
 
-    csv_picker = ft.FilePicker()
-    if hasattr(csv_picker, "on_result"):
-        csv_picker.on_result = on_picker_result
-    if hasattr(page, "services") and csv_picker not in page.services:
-        page.services.append(csv_picker)
+    file_picker = ft.FilePicker()
+    if hasattr(file_picker, "on_result"):
+        file_picker.on_result = on_picker_result
+    if hasattr(page, "services") and file_picker not in page.services:
+        page.services.append(file_picker)
 
     async def open_csv_storage_picker(e=None) -> None:
         if not ensure_active_group():
             notify("Create a batch first.", error=True)
             return
-        if hasattr(csv_picker, "pick_files"):
+        state["picker_mode"] = "csv"
+        state["pending_proof_callback"] = None
+        if hasattr(file_picker, "pick_files"):
             try:
-                res = csv_picker.pick_files(
+                res = file_picker.pick_files(
                     allow_multiple=False,
                     allowed_extensions=["csv"],
                     with_data=True,
@@ -545,7 +606,7 @@ def main(page: ft.Page) -> None:
                 return
             except TypeError:
                 try:
-                    res = csv_picker.pick_files(allow_multiple=False, allowed_extensions=["csv"])
+                    res = file_picker.pick_files(allow_multiple=False, allowed_extensions=["csv"])
                     if hasattr(res, "__await__"):
                         files = await res
                         handle_picked_files(files)
@@ -555,6 +616,36 @@ def main(page: ft.Page) -> None:
                     return
             except Exception as exc:
                 notify(f"Could not open file picker: {exc}", error=True)
+                return
+        notify("FilePicker service is unavailable in this Flet build.", error=True)
+
+    async def open_proof_picker(on_saved) -> None:
+        state["picker_mode"] = "proof"
+        state["pending_proof_callback"] = on_saved
+        exts = ["png", "jpg", "jpeg", "webp", "pdf"]
+        if hasattr(file_picker, "pick_files"):
+            try:
+                res = file_picker.pick_files(
+                    allow_multiple=False,
+                    allowed_extensions=exts,
+                    with_data=True,
+                )
+                if hasattr(res, "__await__"):
+                    files = await res
+                    handle_picked_files(files)
+                return
+            except TypeError:
+                try:
+                    res = file_picker.pick_files(allow_multiple=False)
+                    if hasattr(res, "__await__"):
+                        files = await res
+                        handle_picked_files(files)
+                    return
+                except Exception as exc:
+                    notify(f"Could not open proof picker: {exc}", error=True)
+                    return
+            except Exception as exc:
+                notify(f"Could not open proof picker: {exc}", error=True)
                 return
         notify("FilePicker service is unavailable in this Flet build.", error=True)
 
@@ -625,6 +716,7 @@ def main(page: ft.Page) -> None:
                     (gname, amt, freq_dd.value or "Weekly", chosen_start, fee, datetime.date.today().isoformat()),
                 )
                 state["group_id"] = cur.lastrowid
+                state["selected_cycle_n"] = None
 
             close_overlay(dlg)
             notify(f"Created '{gname}'. Add members in Slots.")
@@ -649,6 +741,7 @@ def main(page: ft.Page) -> None:
             with db() as conn:
                 conn.execute("DELETE FROM groups WHERE id = ?", (grp["id"],))
             state["group_id"] = None
+            state["selected_cycle_n"] = None
             notify(f"Deleted '{grp['name']}'.")
             refresh_all()
 
@@ -701,8 +794,8 @@ def main(page: ft.Page) -> None:
                 )
             )
 
-    # ---- matrix tab (table-only focus, no payout schedule) ---------------- #
-    def render_matrix_tab(grp) -> ft.Control:
+    # ---- Simple weekly tracker (no matrix view) --------------------------- #
+    def render_simple_tab(grp) -> ft.Control:
         if not grp:
             return ft.Card(
                 content=ft.Container(
@@ -718,7 +811,6 @@ def main(page: ft.Page) -> None:
             )
 
         members, entries, payouts = load_group_data(grp["id"])
-
         if not members:
             return ft.Card(
                 content=ft.Container(
@@ -740,20 +832,29 @@ def main(page: ft.Page) -> None:
         entry_map = {(e["member_id"], e["week_date"]): e for e in entries}
         now_idx = current_cycle_index(stats)
 
+        valid_cycles = {s["n"] for s in stats}
+        if state["selected_cycle_n"] not in valid_cycles:
+            state["selected_cycle_n"] = now_idx if now_idx in valid_cycles else 1
+
+        active_stat = next((s for s in stats if s["n"] == state["selected_cycle_n"]), stats[0])
+        active_date = active_stat["date"]
+        active_cycle_no = active_stat["n"]
+        receiver = active_stat["receiver"]
+
         def cycle_locked(cycle_no: int) -> bool:
             if cycle_no in payouts:
                 notify(f"Cycle #{cycle_no} is disbursed. Undo in Reports to edit.", error=True)
                 return True
             return False
 
-        def open_cell_dialog(member, week_date: str, cycle_no: int) -> None:
+        def open_proof_sheet(member, week_date: str, cycle_no: int, existing_rec) -> None:
             if cycle_locked(cycle_no):
                 return
-            existing = entry_map.get((member["id"], week_date))
-            cur_share = str(normalize_cell_share(existing["share_fraction"] if existing else member["member_type"]))
-            cur_status = existing["status"] if existing else "Unpaid"
-            cur_method = (existing["payment_method"] if existing else None) or "GCash"
-            cur_ref = (existing["reference_no"] if existing else "") or ""
+
+            cur_share = str(normalize_cell_share(existing_rec["share_fraction"] if existing_rec else member["member_type"]))
+            cur_method = (existing_rec["payment_method"] if existing_rec else None) or "GCash"
+            cur_ref = (existing_rec["reference_no"] if existing_rec else "") or ""
+            proof_state = {"path": (existing_rec["proof_path"] if existing_rec and "proof_path" in existing_rec.keys() else "") or ""}
 
             share_dd = ft.Dropdown(
                 label="Share (1, 1/2, or 1/4)",
@@ -764,201 +865,410 @@ def main(page: ft.Page) -> None:
                     for k, lbl, mult in CELL_SHARE_OPTIONS
                 ],
             )
-            status_dd = ft.Dropdown(
-                label="Status",
-                value=cur_status,
-                dense=True,
-                options=[ft.dropdown.Option("Paid"), ft.dropdown.Option("Unpaid")],
-            )
             method_dd = ft.Dropdown(
-                label="Method", value=cur_method, dense=True, options=[ft.dropdown.Option(m) for m in PAYMENT_METHODS]
+                label="Method",
+                value=cur_method,
+                dense=True,
+                options=[ft.dropdown.Option(m) for m in PAYMENT_METHODS],
             )
-            ref_tf = ft.TextField(label="Ref / Notes", value=cur_ref, dense=True)
+            ref_tf = ft.TextField(label="Ref / Notes (optional)", value=cur_ref, dense=True)
+            proof_label = ft.Text(
+                Path(proof_state["path"]).name if proof_state["path"] else "No proof attached (optional)",
+                size=11,
+                color=ft.Colors.TEAL_800 if proof_state["path"] else ft.Colors.ON_SURFACE_VARIANT,
+                max_lines=1,
+                overflow=ft.TextOverflow.ELLIPSIS,
+                expand=True,
+            )
+
+            def on_proof_saved(saved_path: str) -> None:
+                proof_state["path"] = saved_path
+                proof_label.value = Path(saved_path).name
+                proof_label.color = ft.Colors.TEAL_800
+                notify("Proof attached.")
+                page.update()
+
+            def clear_proof(ev) -> None:
+                proof_state["path"] = ""
+                proof_label.value = "No proof attached (optional)"
+                proof_label.color = ft.Colors.ON_SURFACE_VARIANT
+                page.update()
 
             dlg = ft.AlertDialog(
                 modal=True,
                 title=ft.Text(f"#{member['slot_number']} {member['full_name']} · {md(week_date)}", size=15),
             )
 
-            def save_cell(ev) -> None:
-                frac = normalize_cell_share(float(share_dd.value or 0.5))
-                status = status_dd.value or "Paid"
+            def save_paid(ev) -> None:
+                frac = normalize_cell_share(float(share_dd.value or member["member_type"]))
                 upsert_entry(
-                    grp, member["id"], week_date, frac, status, method_dd.value, (ref_tf.value or "").strip()
+                    grp, member["id"], week_date, frac, "Paid",
+                    method_dd.value or "GCash", (ref_tf.value or "").strip(), proof_path=proof_state["path"],
                 )
                 close_overlay(dlg)
-                notify(f"Saved {member['full_name']} ({md(week_date)}) → {status} {share_label(frac)}")
+                notify(f"Confirmed Paid: {member['full_name']} ({md(week_date)})")
                 refresh_all()
 
-            def clear_cell(ev) -> None:
-                with db() as conn:
-                    conn.execute(
-                        "DELETE FROM matrix_entries WHERE group_id = ? AND member_id = ? AND week_date = ?",
-                        (grp["id"], member["id"], week_date),
-                    )
+            def mark_unpaid(ev) -> None:
+                frac = normalize_cell_share(float(share_dd.value or member["member_type"]))
+                upsert_entry(
+                    grp, member["id"], week_date, frac, "Unpaid",
+                    method_dd.value or "GCash", (ref_tf.value or "").strip(), proof_path=proof_state["path"],
+                )
                 close_overlay(dlg)
-                notify("Cleared.")
+                notify(f"Marked Unpaid: {member['full_name']} ({md(week_date)})")
                 refresh_all()
 
-            dlg.content = ft.Column([share_dd, status_dd, method_dd, ref_tf], tight=True, width=300, spacing=8)
+            dlg.content = ft.Column(
+                [
+                    share_dd,
+                    method_dd,
+                    ref_tf,
+                    ft.Container(
+                        padding=8,
+                        border_radius=8,
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                        border=ft.Border.all(width=1, color=ft.Colors.OUTLINE_VARIANT),
+                        content=ft.Column(
+                            [
+                                ft.Row(
+                                    [
+                                        ft.Icon(ft.Icons.UPLOAD_FILE, size=18, color=ft.Colors.TEAL_700),
+                                        proof_label,
+                                    ],
+                                    spacing=6,
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                                ft.Row(
+                                    [
+                                        ft.OutlinedButton(
+                                            "Upload Proof (Optional)",
+                                            icon=ft.Icons.IMAGE,
+                                            on_click=lambda ev: page.run_task(open_proof_picker, on_proof_saved),
+                                        ),
+                                        ft.TextButton(
+                                            "Remove",
+                                            on_click=clear_proof,
+                                            disabled=not bool(proof_state["path"]),
+                                        ),
+                                    ],
+                                    spacing=4,
+                                ),
+                            ],
+                            spacing=6,
+                        ),
+                    ),
+                ],
+                tight=True,
+                width=310,
+                spacing=8,
+            )
             dlg.actions = [
-                ft.TextButton("Clear", on_click=clear_cell, disabled=existing is None),
+                ft.TextButton("Mark Unpaid", on_click=mark_unpaid),
                 ft.TextButton("Cancel", on_click=lambda ev: close_overlay(dlg)),
-                ft.FilledButton("Save", on_click=save_cell),
+                ft.FilledButton("Confirm Paid", icon=ft.Icons.CHECK, on_click=save_paid),
             ]
             open_overlay(dlg)
 
-        def quick_toggle(member, week_date: str, cycle_no: int) -> None:
+        def confirm_paid_action(member, week_date: str, cycle_no: int, existing_rec) -> None:
             if cycle_locked(cycle_no):
                 return
-            existing = entry_map.get((member["id"], week_date))
-            if existing and existing["status"] == "Paid":
-                upsert_entry(
-                    grp, member["id"], week_date, existing["share_fraction"], "Unpaid",
-                    existing["payment_method"], existing["reference_no"],
-                )
-                notify(f"{member['full_name']} ({md(week_date)}) → Unpaid")
-            else:
-                frac = existing["share_fraction"] if existing else member["member_type"]
+            frac = normalize_cell_share(existing_rec["share_fraction"] if existing_rec else member["member_type"])
+            amt = grp["contribution"] * frac
+            proof_path = (existing_rec["proof_path"] if existing_rec and "proof_path" in existing_rec.keys() else "") or ""
+
+            def do_confirm() -> None:
                 upsert_entry(
                     grp, member["id"], week_date, frac, "Paid",
-                    (existing["payment_method"] if existing else None) or "GCash",
-                    (existing["reference_no"] if existing else "") or "",
+                    (existing_rec["payment_method"] if existing_rec else None) or "GCash",
+                    (existing_rec["reference_no"] if existing_rec else "") or "",
+                    proof_path=proof_path,
                 )
-                notify(f"{member['full_name']} ({md(week_date)}) → Paid {share_label(frac)}")
-            refresh_all()
+                notify(f"Confirmed Paid: {member['full_name']} ({php(amt)})")
+                refresh_all()
 
-        border = ft.Border.all(width=0.5, color=ft.Colors.OUTLINE_VARIANT)
-        W_NO, W_NAME, W_TYPE, W_PDATE, W_CELL = 34, 108, 42, 84, 52
+            confirm(
+                "Confirm Payment",
+                f"Mark #{member['slot_number']} {member['full_name']} as PAID ({php(amt)}) for Cycle #{cycle_no} ({md(week_date)})?",
+                do_confirm,
+                yes_label="Confirm Paid",
+            )
 
-        header_cells = [
-            ft.Container(ft.Text("#", weight=ft.FontWeight.BOLD, size=11), width=W_NO, padding=4),
-            ft.Container(ft.Text("Name", weight=ft.FontWeight.BOLD, size=11), width=W_NAME, padding=4),
-            ft.Container(ft.Text("Type", weight=ft.FontWeight.BOLD, size=11), width=W_TYPE, padding=4),
-            ft.Container(ft.Text("Payout", weight=ft.FontWeight.BOLD, size=11), width=W_PDATE, padding=4),
-        ]
-        for s in stats:
-            is_now = s["n"] == now_idx
-            header_cells.append(
-                ft.Container(
+        paid_members, unpaid_members = [], []
+        paid_total = unpaid_total = 0.0
+
+        for m in members:
+            rec = entry_map.get((m["id"], active_date))
+            expected_amt = grp["contribution"] * normalize_cell_share(m["member_type"])
+            if rec and rec["status"] == "Paid":
+                paid_members.append((m, rec))
+                paid_total += rec["amount"]
+            else:
+                unpaid_members.append((m, rec, expected_amt))
+                unpaid_total += expected_amt
+
+        total_members = len(members)
+        paid_cnt = len(paid_members)
+        unpaid_cnt = len(unpaid_members)
+        progress_val = (paid_cnt / total_members) if total_members > 0 else 0.0
+
+        cycle_dropdown = ft.Dropdown(
+            value=str(active_cycle_no),
+            dense=True,
+            expand=True,
+            options=[
+                ft.dropdown.Option(
+                    str(s["n"]),
+                    f"Cycle {s['n']} · {md(s['date'])}" + (" (Current)" if s["n"] == now_idx else ""),
+                )
+                for s in stats
+            ],
+        )
+
+        def on_cycle_picked(ev) -> None:
+            if ev.control.value:
+                state["selected_cycle_n"] = int(ev.control.value)
+                refresh_all()
+
+        cycle_dropdown.on_change = on_cycle_picked
+
+        def step_cycle(delta: int) -> None:
+            target_n = max(1, min(len(stats), active_cycle_no + delta))
+            if target_n != active_cycle_no:
+                state["selected_cycle_n"] = target_n
+                refresh_all()
+
+        cycle_selector_row = ft.Row(
+            [
+                ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, disabled=active_cycle_no <= 1, on_click=lambda ev: step_cycle(-1)),
+                cycle_dropdown,
+                ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, disabled=active_cycle_no >= len(stats), on_click=lambda ev: step_cycle(1)),
+            ],
+            spacing=4,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+        progress_ring = ft.Stack(
+            width=72,
+            height=72,
+            alignment=ft.Alignment.CENTER,
+            controls=[
+                ft.ProgressRing(
+                    value=progress_val, width=68, height=68, stroke_width=8,
+                    color=ft.Colors.GREEN_600, bgcolor=ft.Colors.RED_200,
+                ),
+                ft.Text(f"{int(round(progress_val * 100))}%", size=13, weight=ft.FontWeight.BOLD),
+            ],
+        )
+
+        recipient_text = (
+            f"Payout Recipient: #{receiver['slot_number']} {receiver['full_name']}"
+            if receiver else "Payout Recipient: —"
+        )
+
+        overview_card = ft.Container(
+            padding=12,
+            border_radius=12,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(width=1, color=ft.Colors.OUTLINE_VARIANT),
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            progress_ring,
+                            ft.Column(
+                                [
+                                    ft.Text(f"{paid_cnt} / {total_members} Paid", size=18, weight=ft.FontWeight.BOLD),
+                                    ft.Text(f"Collected: {php(paid_total)} / {php(active_stat['expected'])}", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text(recipient_text, size=11, weight=ft.FontWeight.W_600, color=ft.Colors.TEAL_800),
+                                ],
+                                spacing=2,
+                                expand=True,
+                            ),
+                        ],
+                        spacing=12,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.ResponsiveRow(
+                        [
+                            ft.Container(
+                                col={"xs": 6}, padding=10, border_radius=10,
+                                bgcolor=ft.Colors.GREEN_50, border=ft.Border.all(width=1, color=ft.Colors.GREEN_300),
+                                content=ft.Column(
+                                    [
+                                        ft.Row(
+                                            [
+                                                ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.GREEN_700, size=15),
+                                                ft.Text(f"PAID ({paid_cnt})", size=11, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_900),
+                                            ],
+                                            spacing=4,
+                                        ),
+                                        ft.Text(php(paid_total), size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_900),
+                                    ],
+                                    spacing=2,
+                                ),
+                            ),
+                            ft.Container(
+                                col={"xs": 6}, padding=10, border_radius=10,
+                                bgcolor=ft.Colors.RED_50, border=ft.Border.all(width=1, color=ft.Colors.RED_300),
+                                content=ft.Column(
+                                    [
+                                        ft.Row(
+                                            [
+                                                ft.Icon(ft.Icons.CANCEL, color=ft.Colors.RED_700, size=15),
+                                                ft.Text(f"NOT PAID ({unpaid_cnt})", size=11, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_900),
+                                            ],
+                                            spacing=4,
+                                        ),
+                                        ft.Text(php(unpaid_total), size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_900),
+                                    ],
+                                    spacing=2,
+                                ),
+                            ),
+                        ],
+                        spacing=8,
+                        run_spacing=8,
+                    ),
+                ],
+                spacing=10,
+            ),
+        )
+
+        def build_member_status_card(m, rec, is_paid: bool, amount_val: float, share_txt: str) -> ft.Control:
+            is_payout_slot = m["slot_number"] == active_cycle_no
+            has_proof = bool(rec and "proof_path" in rec.keys() and rec["proof_path"])
+
+            sub_parts = [f"Share: {share_txt}"]
+            if is_payout_slot:
+                sub_parts.append("★ Payout")
+            if has_proof:
+                sub_parts.append("Proof attached")
+
+            surface_content = ft.Row(
+                [
+                    ft.Container(
+                        width=32,
+                        height=32,
+                        border_radius=8,
+                        bgcolor=ft.Colors.AMBER_100 if is_payout_slot else ft.Colors.SURFACE_CONTAINER_HIGH,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Text(f"#{m['slot_number']}", size=11, weight=ft.FontWeight.BOLD),
+                    ),
                     ft.Column(
                         [
                             ft.Text(
-                                f"C{s['n']}" + ("✓" if s["payout"] else ""),
-                                size=9,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                                text_align=ft.TextAlign.CENTER,
+                                m["full_name"],
+                                size=13,
+                                weight=ft.FontWeight.W_600,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
                             ),
-                            ft.Text(md(s["date"]), weight=ft.FontWeight.BOLD, size=10, text_align=ft.TextAlign.CENTER),
+                            ft.Text(
+                                " · ".join(sub_parts),
+                                size=10,
+                                color=ft.Colors.TEAL_800 if has_proof else (ft.Colors.AMBER_900 if is_payout_slot else ft.Colors.ON_SURFACE_VARIANT),
+                            ),
                         ],
-                        spacing=0,
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=1,
+                        expand=True,
                     ),
-                    width=W_CELL,
-                    padding=3,
-                    bgcolor=ft.Colors.TEAL_300 if is_now else ft.Colors.TEAL_100,
-                    border=border,
-                )
+                    ft.Text(php(amount_val), size=12, weight=ft.FontWeight.BOLD),
+                    ft.Icon(ft.Icons.UPLOAD_FILE, size=16, color=ft.Colors.TEAL_700 if has_proof else ft.Colors.GREY_500),
+                ],
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
             )
 
-        matrix_rows = [ft.Row(header_cells, spacing=0)]
-
-        for m in members:
-            got_paid_out = m["slot_number"] in payouts
-            auto_pdate = compute_payout_date(grp["start_date"], m["slot_number"], grp["frequency"])
-            row_cells = [
-                ft.Container(ft.Text(str(m["slot_number"]), size=11), width=W_NO, padding=4, border=border),
-                ft.Container(
-                    ft.Text(
-                        ("✓" if got_paid_out else "") + m["full_name"],
-                        size=11,
-                        overflow=ft.TextOverflow.ELLIPSIS,
-                        max_lines=1,
-                    ),
-                    width=W_NAME,
-                    padding=4,
-                    border=border,
-                    tooltip=m["full_name"],
-                ),
-                ft.Container(
-                    ft.Text(member_type_label(m["member_type"]), size=11, weight=ft.FontWeight.BOLD,
-                            text_align=ft.TextAlign.CENTER),
-                    width=W_TYPE, padding=4, border=border,
-                ),
-                ft.Container(
-                    ft.Text(md(auto_pdate), size=10),
-                    width=W_PDATE, padding=4, border=border,
-                ),
-            ]
-            for s in stats:
-                d = s["date"]
-                rec = entry_map.get((m["id"], d))
-                is_paid = bool(rec and rec["status"] == "Paid")
-                is_payout_cell = s["n"] == m["slot_number"]
-                if is_paid:
-                    label, bg, fg = share_label(rec["share_fraction"]), ft.Colors.GREEN_100, ft.Colors.GREEN_900
-                elif is_payout_cell:
-                    label, bg, fg = "★", ft.Colors.AMBER_100, ft.Colors.AMBER_900
-                else:
-                    label, bg, fg = "", ft.Colors.SURFACE, ft.Colors.GREEN_900
-                row_cells.append(
-                    ft.Container(
-                        content=ft.Text(label, size=10, weight=ft.FontWeight.BOLD, color=fg,
-                                        text_align=ft.TextAlign.CENTER),
-                        width=W_CELL,
-                        padding=4,
-                        bgcolor=bg,
-                        border=border,
-                        on_click=lambda ev, mem=m, wd=d, cn=s["n"]: open_cell_dialog(mem, wd, cn),
-                        on_long_press=lambda ev, mem=m, wd=d, cn=s["n"]: quick_toggle(mem, wd, cn),
-                    )
+            if is_paid:
+                action_btn = ft.OutlinedButton(
+                    "Paid ✓",
+                    on_click=lambda ev, mem=m, r=rec: open_proof_sheet(mem, active_date, active_cycle_no, r),
                 )
-            matrix_rows.append(ft.Row(row_cells, spacing=0))
-
-        label_w = W_NO + W_NAME + W_TYPE + W_PDATE
-        footer = [
-            ft.Container(
-                ft.Text("Total / Cycle", size=11, weight=ft.FontWeight.BOLD),
-                width=label_w, padding=4, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH, border=border,
-            )
-        ]
-        for s in stats:
-            if s["collected"] >= s["expected"] - 0.005 and s["expected"] > 0:
-                bg = ft.Colors.GREEN_200
-            elif s["collected"] > 0:
-                bg = ft.Colors.ORANGE_100
             else:
-                bg = ft.Colors.SURFACE_CONTAINER_HIGH
-            footer.append(
-                ft.Container(
-                    ft.Text(short_money(s["collected"]), size=10, weight=ft.FontWeight.BOLD,
-                            text_align=ft.TextAlign.CENTER),
-                    width=W_CELL, padding=4, bgcolor=bg, border=border,
+                action_btn = ft.FilledButton(
+                    "Paid · Confirm",
+                    icon=ft.Icons.CHECK_CIRCLE_OUTLINE,
+                    on_click=lambda ev, mem=m, r=rec: confirm_paid_action(mem, active_date, active_cycle_no, r),
                 )
-            )
-        matrix_rows.append(ft.Row(footer, spacing=0))
 
-        full_grid_width = label_w + (W_CELL * len(stats)) + 8
+            return ft.Container(
+                padding=8,
+                border_radius=10,
+                bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                border=ft.Border.all(
+                    width=1,
+                    color=ft.Colors.GREEN_300 if is_paid else ft.Colors.RED_200,
+                ),
+                content=ft.Column(
+                    [
+                        ft.Container(
+                            padding=ft.Padding.symmetric(horizontal=4, vertical=2),
+                            border_radius=8,
+                            on_click=lambda ev, mem=m, r=rec: open_proof_sheet(mem, active_date, active_cycle_no, r),
+                            content=surface_content,
+                        ),
+                        ft.Row(
+                            [
+                                ft.Text(
+                                    "Tap card surface for optional proof upload",
+                                    size=10,
+                                    color=ft.Colors.ON_SURFACE_VARIANT,
+                                    expand=True,
+                                ),
+                                action_btn,
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    ],
+                    spacing=6,
+                ),
+            )
+
+        unpaid_cards = [
+            build_member_status_card(
+                m, rec=rec, is_paid=False, amount_val=exp_amt,
+                share_txt=share_label(rec["share_fraction"] if rec else m["member_type"]),
+            )
+            for m, rec, exp_amt in unpaid_members
+        ]
+
+        paid_cards = [
+            build_member_status_card(
+                m, rec=rec, is_paid=True, amount_val=rec["amount"],
+                share_txt=share_label(rec["share_fraction"]),
+            )
+            for m, rec in paid_members
+        ]
 
         return ft.Column(
             [
-                ft.Text(
-                    "Tap cell to edit · long-press toggle · ★ payout slot · scroll left/right",
-                    size=10,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
+                cycle_selector_row,
+                overview_card,
+                ft.Row(
+                    [
+                        ft.Icon(ft.Icons.CIRCLE, color=ft.Colors.RED_600, size=10),
+                        ft.Text(f"NOT PAID THIS WEEK ({unpaid_cnt})", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_900),
+                    ],
+                    spacing=6,
                 ),
-                ft.Card(
-                    margin=0,
-                    content=ft.Container(
-                        padding=4,
-                        content=ft.Row(
-                            [ft.Column(matrix_rows, spacing=0, width=full_grid_width)],
-                            scroll=ft.ScrollMode.AUTO,
-                        ),
-                    ),
+                ft.Column(
+                    unpaid_cards if unpaid_cards else [ft.Text("Everyone has paid for this cycle!", size=12, color=ft.Colors.GREEN_800)],
+                    spacing=6,
+                ),
+                ft.Row(
+                    [
+                        ft.Icon(ft.Icons.CIRCLE, color=ft.Colors.GREEN_600, size=10),
+                        ft.Text(f"PAID THIS WEEK ({paid_cnt})", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_900),
+                    ],
+                    spacing=6,
+                ),
+                ft.Column(
+                    paid_cards if paid_cards else [ft.Text("No payments recorded yet for this cycle.", size=12, color=ft.Colors.ON_SURFACE_VARIANT)],
+                    spacing=6,
                 ),
             ],
-            spacing=6,
+            spacing=8,
         )
 
     # ---- members / slots tab ----------------------------------------------- #
@@ -1147,8 +1457,13 @@ def main(page: ft.Page) -> None:
                             ft.Text(f"#{m['slot_number']}", weight=ft.FontWeight.BOLD, width=32, size=12),
                             ft.Column(
                                 [
-                                    ft.Text(m["full_name"], weight=ft.FontWeight.W_600, size=13, max_lines=1,
-                                            overflow=ft.TextOverflow.ELLIPSIS),
+                                    ft.Text(
+                                        m["full_name"],
+                                        weight=ft.FontWeight.W_600,
+                                        size=13,
+                                        max_lines=1,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
                                     ft.Text(auto_pdate, size=11, color=ft.Colors.TEAL_800),
                                 ],
                                 spacing=0,
@@ -1268,12 +1583,14 @@ def main(page: ft.Page) -> None:
                     )
                     if rec and rec["status"] == "Paid":
                         continue
+                    proof_path = (rec["proof_path"] if rec and "proof_path" in rec.keys() else "") or ""
                     upsert_entry(
                         grp, m["id"], s["date"],
                         rec["share_fraction"] if rec else m["member_type"],
                         "Paid",
                         (rec["payment_method"] if rec else None) or "GCash",
                         (rec["reference_no"] if rec else "") or "",
+                        proof_path=proof_path,
                         conn=conn,
                     )
             notify(f"Cycle #{s['n']} marked paid.")
@@ -1350,10 +1667,16 @@ def main(page: ft.Page) -> None:
                         [
                             ft.Column(
                                 [
-                                    ft.Text(f"C{s['n']} · {md(s['date'])} · {receiver['full_name'] if receiver else '—'}",
-                                            size=12, weight=ft.FontWeight.W_600),
-                                    ft.Text(f"{php(s['collected'])} / {php(s['expected'])}" + (f" · ✓ {php(p['net_payout'])}" if p else ""),
-                                            size=11),
+                                    ft.Text(
+                                        f"C{s['n']} · {md(s['date'])} · {receiver['full_name'] if receiver else '—'}",
+                                        size=12,
+                                        weight=ft.FontWeight.W_600,
+                                    ),
+                                    ft.Text(
+                                        f"{php(s['collected'])} / {php(s['expected'])}"
+                                        + (f" · ✓ {php(p['net_payout'])}" if p else ""),
+                                        size=11,
+                                    ),
                                 ],
                                 spacing=1,
                                 expand=True,
@@ -1377,8 +1700,12 @@ def main(page: ft.Page) -> None:
                 bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                 content=ft.Row(
                     [
-                        ft.Text(f"#{m['slot_number']} {m['full_name']} ({member_type_label(m['member_type'])})",
-                                size=12, weight=ft.FontWeight.W_600, expand=True),
+                        ft.Text(
+                            f"#{m['slot_number']} {m['full_name']} ({member_type_label(m['member_type'])})",
+                            size=12,
+                            weight=ft.FontWeight.W_600,
+                            expand=True,
+                        ),
                         ft.Text(
                             f"{php(paid_by_member[m['id']])} / {php(grp['contribution'] * normalize_cell_share(m['member_type']) * n_cycles)}",
                             size=11,
@@ -1404,6 +1731,7 @@ def main(page: ft.Page) -> None:
     def on_group_selected(e) -> None:
         if e.control.value:
             state["group_id"] = int(e.control.value)
+            state["selected_cycle_n"] = None
             refresh_all()
 
     group_dropdown.on_change = on_group_selected
@@ -1413,7 +1741,7 @@ def main(page: ft.Page) -> None:
         allow_multiple_selection=False,
         expand=True,
         segments=[
-            ft.Segment(value="0", label=ft.Text("Matrix", size=12), icon=ft.Icon(ft.Icons.GRID_ON, size=16)),
+            ft.Segment(value="0", label=ft.Text("Simple", size=12), icon=ft.Icon(ft.Icons.CHECK_CIRCLE_OUTLINE, size=16)),
             ft.Segment(value="1", label=ft.Text("Slots", size=12), icon=ft.Icon(ft.Icons.GROUPS, size=16)),
             ft.Segment(value="2", label=ft.Text("Reports", size=12), icon=ft.Icon(ft.Icons.ASSESSMENT, size=16)),
         ],
@@ -1438,7 +1766,7 @@ def main(page: ft.Page) -> None:
         build_summary_cards(grp)
         tab_content.controls.clear()
         if state["tab_index"] == 0:
-            tab_content.controls.append(render_matrix_tab(grp))
+            tab_content.controls.append(render_simple_tab(grp))
         elif state["tab_index"] == 1:
             tab_content.controls.append(render_members_tab(grp))
         else:
@@ -1449,7 +1777,7 @@ def main(page: ft.Page) -> None:
         [
             ft.Row(
                 [
-                    ft.Text("Paluwagan Matrix", size=18, weight=ft.FontWeight.BOLD),
+                    ft.Text("Paluwagan", size=18, weight=ft.FontWeight.BOLD),
                     ft.Row(
                         [
                             ft.FilledButton("New Batch", icon=ft.Icons.ADD, on_click=open_new_group_dialog),
@@ -1475,6 +1803,6 @@ def main(page: ft.Page) -> None:
 
 if __name__ == "__main__":
     if hasattr(ft, "run"):
-        ft.run(main)
+        ft.run(main, assets_dir="assets")
     else:
-        ft.app(target=main)
+        ft.app(target=main, assets_dir="assets")
