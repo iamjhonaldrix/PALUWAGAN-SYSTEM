@@ -2,6 +2,7 @@ import calendar
 import csv
 import datetime
 import io
+import os
 import random
 import shutil
 import sqlite3
@@ -188,7 +189,7 @@ def parse_members_csv(csv_path: Path) -> list[dict]:
 
 
 # --------------------------------------------------------------------------- #
-# Formatting helpers
+# Formatting & Messenger summary helpers
 # --------------------------------------------------------------------------- #
 def php(amount: float) -> str:
     return f"₱{amount:,.2f}"
@@ -208,6 +209,55 @@ def parse_amount(text: str, default: float = 0.0) -> float:
 def md(date_str: str) -> str:
     """'2026-03-15' -> '03/15'"""
     return date_str[5:].replace("-", "/")
+
+
+def format_short_date_mmddyy(date_str: str) -> str:
+    """'2026-05-31' -> '05-31-26'"""
+    try:
+        dt = datetime.date.fromisoformat((date_str or "").strip()[:10])
+        return dt.strftime("%m-%d-%y")
+    except ValueError:
+        return (date_str or "").strip()
+
+
+def format_header_date(today: datetime.date | None = None) -> str:
+    """'Dec.26,26'"""
+    d = today or datetime.date.today()
+    month_abbr = d.strftime("%b") + ("." if d.month != 5 else "")
+    return f"{month_abbr}{d.day},{d.strftime('%y')}"
+
+
+def build_messenger_payment_list(
+    grp,
+    members,
+    entries,
+    payout_slot_number: int | None = None,
+    today: datetime.date | None = None,
+) -> str:
+    """Loop through all members, mark Paid (✅) or Unpaid (❌), and format for Messenger."""
+    paid_by_member = defaultdict(bool)
+    for e in entries:
+        if e["status"] == "Paid":
+            paid_by_member[e["member_id"]] = True
+
+    header_date = format_header_date(today)
+    lines = [f"Over all list of payment's as of today,{header_date}"]
+    if payout_slot_number:
+        lines.append(f"   👉#{payout_slot_number}🥰")
+
+    for m in members:
+        slot = int(m["slot_number"])
+        mark = "✅" if paid_by_member[m["id"]] else "❌"
+        clean_name = (m["full_name"] or "").strip().replace(" ", "")
+        pdate_raw = m["payout_date"] or compute_payout_date(
+            grp["start_date"], slot, grp["frequency"]
+        )
+        pdate = format_short_date_mmddyy(pdate_raw)
+        lines.append(f"{mark}{slot}.{clean_name}={pdate}")
+        if payout_slot_number and slot == payout_slot_number:
+            lines.append("     (SASAHOD)")
+
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- #
@@ -239,6 +289,12 @@ def init_db() -> None:
     with db() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                display_name TEXT NOT NULL DEFAULT 'Paluwagan Manager'
+            );
+            INSERT OR IGNORE INTO profile (id, display_name) VALUES (1, 'Paluwagan Manager');
+
             CREATE TABLE IF NOT EXISTS groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -304,6 +360,25 @@ def init_db() -> None:
         e_cols = {r[1] for r in conn.execute("PRAGMA table_info(matrix_entries)").fetchall()}
         if "proof_path" not in e_cols:
             conn.execute("ALTER TABLE matrix_entries ADD COLUMN proof_path TEXT DEFAULT '';")
+
+
+def get_profile_name() -> str:
+    with db() as conn:
+        row = conn.execute("SELECT display_name FROM profile WHERE id = 1").fetchone()
+        return (row["display_name"] if row else "Paluwagan Manager").strip() or "Paluwagan Manager"
+
+
+def set_profile_name(name: str) -> str:
+    cleaned = (name or "").strip() or "Paluwagan Manager"
+    with db() as conn:
+        conn.execute(
+            """
+            INSERT INTO profile (id, display_name) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name
+            """,
+            (cleaned,),
+        )
+    return cleaned
 
 
 def _recalc_payout_dates(conn: sqlite3.Connection, group_id: int) -> None:
@@ -414,7 +489,7 @@ def current_cycle_index(stats: list[dict]) -> int | None:
 
 
 # --------------------------------------------------------------------------- #
-# UI (phone-first)
+# UI (bottom nav: Home, Slots, Reports, Profile + bottom-aligned Exit)      #
 # --------------------------------------------------------------------------- #
 def main(page: ft.Page) -> None:
     init_db()
@@ -422,18 +497,26 @@ def main(page: ft.Page) -> None:
     page.title = "Paluwagan"
     page.theme_mode = ft.ThemeMode.LIGHT
     page.theme = ft.Theme(color_scheme_seed=ft.Colors.TEAL, use_material3=True)
-    page.padding = 10
+    page.padding = 0
     page.scroll = ft.ScrollMode.AUTO
+
+    # Hide Android status bar (time/battery) and bottom navigation bar (Back/Home/Tabs)
+    try:
+        page.window.full_screen = True
+        page.window.frameless = True
+        page.window.prevent_close = True
+    except Exception:
+        pass
 
     state = {
         "group_id": None,
-        "tab_index": 0,
+        "tab_index": 0,  # 0: Home, 1: Slots, 2: Reports, 3: Profile
         "selected_cycle_n": None,
         "picker_mode": "csv",  # "csv" | "proof"
         "pending_proof_callback": None,
     }
 
-    # ---- overlay helpers --------------------------------------------------- #
+    # ---- overlay & exit helpers -------------------------------------------- #
     def open_overlay(ctrl: ft.Control) -> None:
         if hasattr(page, "show_dialog"):
             page.show_dialog(ctrl)
@@ -474,6 +557,103 @@ def main(page: ft.Page) -> None:
             ft.FilledButton(yes_label, on_click=yes, style=btn_style),
         ]
         open_overlay(dlg)
+
+    async def do_exit_app() -> None:
+        try:
+            if hasattr(page, "window") and hasattr(page.window, "destroy"):
+                res = page.window.destroy()
+                if hasattr(res, "__await__"):
+                    await res
+                os._exit(0)
+            if hasattr(page, "window") and hasattr(page.window, "close"):
+                res = page.window.close()
+                if hasattr(res, "__await__"):
+                    await res
+                os._exit(0)
+        except Exception:
+            pass
+        os._exit(0)
+
+    def open_exit_dialog(e=None) -> None:
+        confirm(
+            "Exit Paluwagan?",
+            "Close the app now?",
+            lambda: page.run_task(do_exit_app),
+            yes_label="Exit",
+            danger=True,
+        )
+
+    def on_window_event(e) -> None:
+        ev_type = getattr(e, "data", None) or getattr(e, "type", None)
+        if str(ev_type).lower().endswith("close"):
+            open_exit_dialog()
+
+    try:
+        if hasattr(page, "window") and hasattr(page.window, "on_event"):
+            page.window.on_event = on_window_event
+    except Exception:
+        pass
+
+    async def copy_messenger_list(
+        grp,
+        members,
+        entries,
+        payout_slot_number: int | None = None,
+    ) -> None:
+        if not members:
+            notify("No members to copy.", error=True)
+            return
+
+        text = build_messenger_payment_list(
+            grp,
+            members,
+            entries,
+            payout_slot_number=payout_slot_number,
+        )
+
+        copied = False
+        if hasattr(page, "set_clipboard"):
+            try:
+                res = page.set_clipboard(text)
+                if hasattr(res, "__await__"):
+                    await res
+                copied = True
+            except Exception:
+                copied = False
+
+        msg_tf = ft.TextField(
+            value=text,
+            multiline=True,
+            min_lines=10,
+            max_lines=16,
+            dense=True,
+        )
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Payment List", size=15),
+            content=ft.Column([msg_tf], tight=True, width=330),
+        )
+
+        async def copy_again(ev) -> None:
+            payload = msg_tf.value or ""
+            if hasattr(page, "set_clipboard"):
+                try:
+                    res = page.set_clipboard(payload)
+                    if hasattr(res, "__await__"):
+                        await res
+                    notify("Copied to clipboard.")
+                    return
+                except Exception:
+                    pass
+            notify("Select all & copy manually from the box.", error=True)
+
+        dlg.actions = [
+            ft.TextButton("Close", on_click=lambda ev: close_overlay(dlg)),
+            ft.FilledButton("Copy Again", icon=ft.Icons.COPY, on_click=copy_again),
+        ]
+        open_overlay(dlg)
+        if copied:
+            notify("Messenger list copied to clipboard.")
 
     def ensure_active_group():
         groups = get_groups()
@@ -794,8 +974,8 @@ def main(page: ft.Page) -> None:
                 )
             )
 
-    # ---- Simple weekly tracker (no matrix view) --------------------------- #
-    def render_simple_tab(grp) -> ft.Control:
+    # ---- Home tab (weekly tracker) ----------------------------------------- #
+    def render_home_tab(grp) -> ft.Control:
         if not grp:
             return ft.Card(
                 content=ft.Container(
@@ -1128,6 +1308,14 @@ def main(page: ft.Page) -> None:
                         ],
                         spacing=8,
                         run_spacing=8,
+                    ),
+                    ft.OutlinedButton(
+                        "Copy Messenger List",
+                        icon=ft.Icons.COPY,
+                        width=float("inf"),
+                        on_click=lambda ev: page.run_task(
+                            copy_messenger_list, grp, members, entries, active_cycle_no
+                        ),
                     ),
                 ],
                 spacing=10,
@@ -1551,6 +1739,7 @@ def main(page: ft.Page) -> None:
         stats = cycle_stats(grp, members, entries, payouts)
         n_cycles = len(stats)
         safe_name = "".join(ch if ch.isalnum() else "_" for ch in grp["name"]).strip("_") or "paluwagan"
+        now_idx = current_cycle_index(stats)
 
         def export_csv(e) -> None:
             if not members:
@@ -1718,7 +1907,15 @@ def main(page: ft.Page) -> None:
 
         return ft.Column(
             [
-                ft.FilledButton("Export Matrix CSV", icon=ft.Icons.DOWNLOAD, on_click=export_csv, width=float("inf")),
+                ft.FilledButton(
+                    "Copy Messenger List",
+                    icon=ft.Icons.COPY,
+                    on_click=lambda ev: page.run_task(
+                        copy_messenger_list, grp, members, entries, state["selected_cycle_n"] or now_idx
+                    ),
+                    width=float("inf"),
+                ),
+                ft.OutlinedButton("Export CSV", icon=ft.Icons.DOWNLOAD, on_click=export_csv, width=float("inf")),
                 ft.Text("Cycles & Payouts", weight=ft.FontWeight.BOLD, size=13),
                 ft.Column(cycle_tiles, spacing=6),
                 ft.Text("Member Totals", weight=ft.FontWeight.BOLD, size=13),
@@ -1727,7 +1924,86 @@ def main(page: ft.Page) -> None:
             spacing=8,
         )
 
-    # ---- navigation / refresh --------------------------------------------- #
+    # ---- Profile tab (Name + Edit Name + bottom-aligned Exit App) ---------- #
+    def open_edit_name_dialog(e=None) -> None:
+        current_name = get_profile_name()
+        name_tf = ft.TextField(
+            label="Display Name",
+            value=current_name,
+            autofocus=True,
+            dense=True,
+        )
+        dlg = ft.AlertDialog(modal=True, title=ft.Text("Edit Name"))
+
+        def save_name(ev) -> None:
+            saved = set_profile_name(name_tf.value or "")
+            close_overlay(dlg)
+            notify(f"Updated name to '{saved}'.")
+            refresh_all()
+
+        dlg.content = ft.Column([name_tf], tight=True, width=300)
+        dlg.actions = [
+            ft.TextButton("Cancel", on_click=lambda ev: close_overlay(dlg)),
+            ft.FilledButton("Save", icon=ft.Icons.CHECK, on_click=save_name),
+        ]
+        open_overlay(dlg)
+
+    def render_profile_tab(grp) -> ft.Control:
+        profile_name = get_profile_name()
+
+        edit_name_btn = ft.OutlinedButton(
+            "Edit Name",
+            icon=ft.Icons.EDIT,
+            width=float("inf"),
+            on_click=open_edit_name_dialog,
+        )
+
+        exit_btn = ft.FilledButton(
+            "Exit App",
+            icon=ft.Icons.EXIT_TO_APP,
+            width=float("inf"),
+            style=ft.ButtonStyle(bgcolor=ft.Colors.RED_700, color=ft.Colors.WHITE),
+            on_click=open_exit_dialog,
+        )
+
+        return ft.Column(
+            [
+                ft.Card(
+                    margin=0,
+                    content=ft.Container(
+                        padding=14,
+                        content=ft.Column(
+                            [
+                                ft.Row(
+                                    [
+                                        ft.CircleAvatar(
+                                            bgcolor=ft.Colors.TEAL_700,
+                                            color=ft.Colors.WHITE,
+                                            content=ft.Icon(ft.Icons.PERSON),
+                                        ),
+                                        ft.Text(
+                                            profile_name,
+                                            size=16,
+                                            weight=ft.FontWeight.BOLD,
+                                            expand=True,
+                                        ),
+                                    ],
+                                    spacing=10,
+                                ),
+                                edit_name_btn,
+                            ],
+                            spacing=12,
+                        ),
+                    ),
+                ),
+                ft.Container(expand=True),
+                exit_btn,
+            ],
+            spacing=12,
+            expand=True,
+        )
+
+    # ---- navigation / refresh (bottom NavigationBar) ----------------------- #
     def on_group_selected(e) -> None:
         if e.control.value:
             state["group_id"] = int(e.control.value)
@@ -1736,42 +2012,36 @@ def main(page: ft.Page) -> None:
 
     group_dropdown.on_change = on_group_selected
 
-    nav_bar = ft.SegmentedButton(
-        selected=["0"],
-        allow_multiple_selection=False,
-        expand=True,
-        segments=[
-            ft.Segment(value="0", label=ft.Text("Simple", size=12), icon=ft.Icon(ft.Icons.CHECK_CIRCLE_OUTLINE, size=16)),
-            ft.Segment(value="1", label=ft.Text("Slots", size=12), icon=ft.Icon(ft.Icons.GROUPS, size=16)),
-            ft.Segment(value="2", label=ft.Text("Reports", size=12), icon=ft.Icon(ft.Icons.ASSESSMENT, size=16)),
-        ],
-    )
-
-    def on_nav_change(e) -> None:
-        vals = list(e.control.selected or [])
-        sel = vals[0] if vals else "0"
-        nav_bar.selected = [str(sel)]
-        state["tab_index"] = int(sel)
+    def on_bottom_nav_change(e) -> None:
+        state["tab_index"] = int(e.control.selected_index or 0)
         refresh_all()
 
-    nav_bar.on_change = on_nav_change
-
-    def refresh_all() -> None:
-        groups = get_groups()
-        group_dropdown.options = [ft.dropdown.Option(str(g["id"]), g["name"]) for g in groups]
-        grp = ensure_active_group()
-        group_dropdown.value = str(grp["id"]) if grp else None
-        nav_bar.selected = [str(state["tab_index"])]
-
-        build_summary_cards(grp)
-        tab_content.controls.clear()
-        if state["tab_index"] == 0:
-            tab_content.controls.append(render_simple_tab(grp))
-        elif state["tab_index"] == 1:
-            tab_content.controls.append(render_members_tab(grp))
-        else:
-            tab_content.controls.append(render_reports_tab(grp))
-        page.update()
+    page.navigation_bar = ft.NavigationBar(
+        selected_index=0,
+        on_change=on_bottom_nav_change,
+        destinations=[
+            ft.NavigationBarDestination(
+                icon=ft.Icons.HOME_OUTLINED,
+                selected_icon=ft.Icons.HOME,
+                label="Home",
+            ),
+            ft.NavigationBarDestination(
+                icon=ft.Icons.LIST_ALT_OUTLINED,
+                selected_icon=ft.Icons.LIST_ALT,
+                label="Slots",
+            ),
+            ft.NavigationBarDestination(
+                icon=ft.Icons.BAR_CHART_OUTLINED,
+                selected_icon=ft.Icons.BAR_CHART,
+                label="Reports",
+            ),
+            ft.NavigationBarDestination(
+                icon=ft.Icons.PERSON_OUTLINE,
+                selected_icon=ft.Icons.PERSON,
+                label="Profile",
+            ),
+        ],
+    )
 
     header = ft.Column(
         [
@@ -1797,7 +2067,50 @@ def main(page: ft.Page) -> None:
         spacing=6,
     )
 
-    page.add(header, summary_row, nav_bar, tab_content)
+    root_column = ft.Column([header, summary_row, tab_content], spacing=10)
+    root_container = ft.Container(padding=10, content=root_column)
+    root_body = ft.SafeArea(content=root_container)
+
+    def refresh_all() -> None:
+        groups = get_groups()
+        group_dropdown.options = [ft.dropdown.Option(str(g["id"]), g["name"]) for g in groups]
+        grp = ensure_active_group()
+        group_dropdown.value = str(grp["id"]) if grp else None
+        page.navigation_bar.selected_index = state["tab_index"]
+
+        build_summary_cards(grp)
+        tab_content.controls.clear()
+        if state["tab_index"] == 0:
+            page.scroll = ft.ScrollMode.AUTO
+            root_body.expand = False
+            root_container.expand = False
+            root_column.expand = False
+            tab_content.expand = False
+            tab_content.controls.append(render_home_tab(grp))
+        elif state["tab_index"] == 1:
+            page.scroll = ft.ScrollMode.AUTO
+            root_body.expand = False
+            root_container.expand = False
+            root_column.expand = False
+            tab_content.expand = False
+            tab_content.controls.append(render_members_tab(grp))
+        elif state["tab_index"] == 2:
+            page.scroll = ft.ScrollMode.AUTO
+            root_body.expand = False
+            root_container.expand = False
+            root_column.expand = False
+            tab_content.expand = False
+            tab_content.controls.append(render_reports_tab(grp))
+        else:
+            page.scroll = None
+            root_body.expand = True
+            root_container.expand = True
+            root_column.expand = True
+            tab_content.expand = True
+            tab_content.controls.append(render_profile_tab(grp))
+        page.update()
+
+    page.add(root_body)
     refresh_all()
 
 
