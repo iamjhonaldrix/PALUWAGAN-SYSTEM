@@ -4,7 +4,7 @@ A mobile-first Paluwagan (rotating savings and credit association) tracker built
 
 ## Download
 
-👉 **[Click here to download the Android APK (v1.0.0 — arm64-v8a)](https://github.com/iamjhonaldrix/PALUWAGAN-SYSTEM/releases/download/v1.0.0/app-arm64-v8a-release.apk)**
+👉 **[Click here to download the Android APK (v1.0.0 — arm64-v8a)](https://github.com/iamjhonaldrix/PALUWAGAN-SYSTEM/releases/download/v1.0.0/paluwagan-arm64-v8a.apk)**
 
 > Need a different ABI or want to inspect all release files? Browse the [Latest Releases page](https://github.com/iamjhonaldrix/PALUWAGAN-SYSTEM/releases/latest).
 
